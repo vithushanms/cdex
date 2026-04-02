@@ -24,7 +24,7 @@ _BASE_SCHEMA = pa.schema(
         pa.field("tags", pa.list_(pa.string())),
         pa.field("usage_count", pa.int64()),
         pa.field("is_favorite", pa.bool_()),
-        pa.field("vector", pa.list_(pa.float32())),
+        pa.field("vector", pa.list_(pa.float32(), 384)),
     ]
 )
 
@@ -61,21 +61,38 @@ def save_command(entry: CommandEntry) -> None:
     db = get_db()
     table = _open_table(db)
 
-    row = {
-        "id": entry.id,
-        "command": entry.command,
-        "description": entry.description,
-        "tags": entry.tags,
-        "usage_count": entry.usage_count,
-        "is_favorite": entry.is_favorite,
-        "vector": [float(x) for x in entry.embedding],
-    }
-
-    # Upsert: delete existing row with same id (if any) then add fresh.
+    # Dedup: if the exact command string already exists, reuse its ID so we
+    # update in place rather than insert a duplicate.
+    safe_cmd = entry.command.replace("'", "''")
     try:
-        table.delete(f"id = '{entry.id}'")
+        existing = table.search().where(f"command = '{safe_cmd}'").limit(1).to_list()
     except Exception:
-        pass
+        existing = []
+
+    if existing:
+        # Preserve the original row's identity and usage stats.
+        existing_id = existing[0]["id"]
+        table.delete(f"id = '{existing_id}'")
+        row = {
+            "id": existing_id,
+            "command": entry.command,
+            "description": entry.description,
+            "tags": entry.tags,
+            "usage_count": existing[0].get("usage_count", entry.usage_count),
+            "is_favorite": existing[0].get("is_favorite", entry.is_favorite),
+            "vector": [float(x) for x in entry.embedding],
+        }
+    else:
+        row = {
+            "id": entry.id,
+            "command": entry.command,
+            "description": entry.description,
+            "tags": entry.tags,
+            "usage_count": entry.usage_count,
+            "is_favorite": entry.is_favorite,
+            "vector": [float(x) for x in entry.embedding],
+        }
+
     table.add([row])
 
 
@@ -110,7 +127,11 @@ def toggle_favorite(command_id: str) -> bool:
 # Read / Search operations
 # ---------------------------------------------------------------------------
 
-_SIMILARITY_THRESHOLD = 0.85
+# Pre-filter floor: minimum raw similarity to include a result at all.
+# This is necessary but not sufficient — compute_confidence() applies the final gate.
+_MIN_SIMILARITY = 0.70
+# Composite confidence gate used by the default command in main.py.
+_CONFIDENCE_THRESHOLD = 0.75
 
 
 def search_similar(
@@ -120,10 +141,14 @@ def search_similar(
 ) -> list[CommandEntry]:
     """
     Return up to *top_k* commands whose cosine similarity to *query_vector*
-    exceeds *threshold* (default 0.85).  Returns [] if no match is found.
+    exceeds *threshold* (default _MIN_SIMILARITY).  Returns [] if no match is found.
+
+    Each returned entry has its ``similarity_score`` field populated.
+    The caller should pass results through ``compute_confidence()`` to apply
+    the composite gate before deciding to use library results vs. the LLM.
     """
     if threshold is None:
-        threshold = _SIMILARITY_THRESHOLD
+        threshold = _MIN_SIMILARITY
 
     db = get_db()
     table = _open_table(db)
@@ -145,9 +170,50 @@ def search_similar(
         distance = row.get("_distance", 1.0)
         similarity = 1.0 - distance
         if similarity >= threshold:
-            entries.append(_row_to_entry(row))
+            entry = _row_to_entry(row)
+            entry.similarity_score = similarity
+            entries.append(entry)
 
     return entries
+
+
+def compute_confidence(hits: list[CommandEntry]) -> float:
+    """
+    Composite confidence score for the top search result (0.0–1.0).
+
+    Combines raw cosine similarity, distinctiveness gap between the top two
+    results, log-scaled usage history, and explicit favourite status.
+
+    Formula (weights sum to 1.0):
+        confidence = 0.60 * raw_similarity
+                   + 0.20 * gap_bonus        # (sim_1 - sim_2) / sim_1
+                   + 0.10 * usage_bonus      # log-scaled, saturates at 100 uses
+                   + 0.10 * favorite_bonus   # 1.0 if is_favorite else 0.0
+
+    Returns 0.0 for an empty hit list.
+    """
+    import math  # stdlib — deferred to match project startup-speed convention
+
+    if not hits:
+        return 0.0
+
+    top = hits[0]
+    raw_sim = top.similarity_score
+
+    if len(hits) > 1 and raw_sim > 0:
+        gap_bonus = (raw_sim - hits[1].similarity_score) / raw_sim
+    else:
+        gap_bonus = 1.0  # single result is fully distinctive
+
+    usage_bonus = min(1.0, math.log(1 + top.usage_count) / math.log(101))
+    favorite_bonus = 1.0 if top.is_favorite else 0.0
+
+    return (
+        0.60 * raw_sim
+        + 0.20 * gap_bonus
+        + 0.10 * usage_bonus
+        + 0.10 * favorite_bonus
+    )
 
 
 def list_all() -> list[CommandEntry]:

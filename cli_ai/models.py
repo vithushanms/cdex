@@ -20,6 +20,8 @@ class CommandEntry(BaseModel):
     # Embedding is stored in LanceDB directly as a separate column;
     # we keep it optional here for export/import flows where it is omitted.
     embedding: Optional[list[float]] = None
+    # Transient field — populated by search_similar(), never persisted to DB or exports.
+    similarity_score: float = Field(default=0.0, exclude=True)
 
     model_config = {"arbitrary_types_allowed": True}
 

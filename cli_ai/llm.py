@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 from typing import Literal
 
@@ -59,19 +60,39 @@ def _detect_backend() -> BackendType:
 # Shared prompt builder
 # ---------------------------------------------------------------------------
 
-_SYSTEM_PROMPT = (
+def _get_env_context() -> str:
+    """Return a compact string describing the current OS/shell environment."""
+    system = platform.system()
+    if system == "Darwin":
+        os_name = f"macOS {platform.mac_ver()[0]}"
+    elif system == "Linux":
+        try:
+            import distro  # noqa: PLC0415
+            os_name = f"Linux ({distro.name(pretty=True)})"
+        except ImportError:
+            os_name = f"Linux ({platform.version()})"
+    else:
+        os_name = f"{system} {platform.release()}"
+
+    arch = platform.machine()
+    shell = os.path.basename(os.environ.get("SHELL", "sh"))
+    return f"OS: {os_name} | Arch: {arch} | Shell: {shell}"
+
+
+_SYSTEM_PROMPT_TEMPLATE = (
     "You are a shell command expert. "
     "When given a natural-language description of a task, respond with a JSON array "
     "of exactly {n} objects. Each object must have two string fields: "
     '"command" (the shell command) and "description" (a brief explanation). '
-    "Return ONLY the JSON array — no markdown fences, no prose."
+    "Return ONLY the JSON array — no markdown fences, no prose. "
+    "Tailor all commands for the user's environment: {env_context}."
 )
 
 _USER_TEMPLATE = "Task: {prompt}\n\nRespond with a JSON array of {n} shell command objects."
 
 
 def _build_messages(prompt: str, n: int) -> tuple[str, str]:
-    system = _SYSTEM_PROMPT.format(n=n)
+    system = _SYSTEM_PROMPT_TEMPLATE.format(n=n, env_context=_get_env_context())
     user = _USER_TEMPLATE.format(prompt=prompt, n=n)
     return system, user
 

@@ -22,11 +22,23 @@ import re
 import sys
 import termios
 import tty
-from typing import Optional
+from typing import Union
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
+
+
+# ---------------------------------------------------------------------------
+# Regenerate sentinel
+# ---------------------------------------------------------------------------
+
+
+class _RegenerateSignal:
+    """Returned by select_command() when the user requests a fresh LLM call."""
+
+
+REGENERATE: _RegenerateSignal = _RegenerateSignal()
 
 console = Console()
 
@@ -65,7 +77,8 @@ def _getch() -> str:
 def select_command(
     candidates: list[tuple[str, str]],
     source_label: str = "",
-) -> Optional[str]:
+    allow_regenerate: bool = False,
+) -> Union[str, _RegenerateSignal, None]:
     """
     Display an interactive panel letting the user cycle through *candidates*
     with arrow keys and select one with Enter.
@@ -90,17 +103,18 @@ def select_command(
         counter = Text(f"[{idx + 1}/{total}]", style="bold cyan")
         command_text = Text(cmd, style="bold green")
         desc_text = Text(desc, style="dim white")
-        nav = Text(
-            "↑/↓  or  j/k  to cycle  ·  Enter  to select  ·  q  to cancel",
-            style="dim",
-        )
+        nav_str = "↑/↓  or  j/k  to cycle  ·  Enter  to select"
+        if allow_regenerate:
+            nav_str += "  ·  r  to regenerate"
+        nav_str += "  ·  q  to cancel"
+        nav = Text(nav_str, style="dim")
         body = Text.assemble(
             counter, "  ", command_text, "\n", desc_text, "\n\n", nav
         )
         subtitle = f" {source_label} " if source_label else ""
         panel = Panel(
             body,
-            title=" cli_ai ",
+            title=" cdex ",
             subtitle=subtitle,
             border_style="bright_blue",
             padding=(0, 1),
@@ -125,6 +139,9 @@ def select_command(
             _render(clear=True)
         elif key in ("\r", "\n"):  # Enter — select
             break
+        elif key == "r" and allow_regenerate:  # regenerate — bypass cache
+            console.print("[dim]Regenerating with AI…[/dim]")
+            return REGENERATE
         elif key in ("q", "\x03"):  # q or Ctrl-C — cancel
             console.print("[dim]Cancelled.[/dim]")
             return None
@@ -177,15 +194,21 @@ def prompt_save() -> bool:
     return answer in ("", "y", "yes")
 
 
-def prompt_description_and_tags(command: str) -> tuple[str, list[str]]:
+def prompt_description_and_tags(command: str, suggested_description: str = "") -> tuple[str, list[str]]:
     """
     Interactively gather a description and optional tags for a command that
     is about to be saved.
+
+    If *suggested_description* is provided it is shown as a pre-filled default
+    so the user can simply press Enter to accept it.
     """
     console.print(f"\n[dim]Command:[/dim] [green]{command}[/green]")
-    description = console.input("[bold]Description[/bold]: ").strip()
-    if not description:
-        description = command  # fallback
+    if suggested_description:
+        console.print(f"[dim]Description:[/dim] [italic]{suggested_description}[/italic]")
+        raw = console.input("[bold]Description[/bold] [dim](Enter to accept)[/dim]: ").strip()
+        description = raw if raw else suggested_description
+    else:
+        description = console.input("[bold]Description[/bold]: ").strip() or command
     raw_tags = console.input("[bold]Tags[/bold] [dim](comma-separated, optional)[/dim]: ").strip()
     tags = [t.strip() for t in raw_tags.split(",") if t.strip()] if raw_tags else []
     return description, tags

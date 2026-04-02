@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -27,10 +26,12 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
-load_dotenv()  # load .env if present
+load_dotenv()  # load local .env (dev convenience)
+from cli_ai.config import load_config  # noqa: E402
+load_config()  # load ~/.cli_ai/config (override=True)
 
 app = typer.Typer(
-    name="cli_ai",
+    name="cdex",
     help="AI-powered terminal command lifecycle manager.",
     add_completion=False,
     no_args_is_help=True,
@@ -81,6 +82,14 @@ def _save_after_run(command: str, description: str = "", tags: list[str] | None 
 # ---------------------------------------------------------------------------
 
 
+@app.command()
+def init() -> None:
+    """Run the first-time setup wizard to configure your LLM backend and permissions."""
+    from cli_ai.config import run_init_wizard  # noqa: PLC0415
+
+    run_init_wizard()
+
+
 @app.command(name="run", hidden=True)
 @app.callback(invoke_without_command=True)
 def default(
@@ -94,54 +103,79 @@ def default(
         console.print(ctx.get_help())
         raise typer.Exit()
 
-    from cli_ai import database, llm, models, ui  # noqa: PLC0415
+    from cli_ai.config import config_exists, run_init_wizard  # noqa: PLC0415
 
-    # ── Phase 1: embed the query ──────────────────────────────────────────
+    if not config_exists():
+        console.print("[bold cyan]Welcome to cli_ai![/bold cyan] Let's get you set up first.\n")
+        run_init_wizard()
+
+    from cli_ai import database, llm, ui  # noqa: PLC0415
+    from cli_ai.sandbox import run_sandbox  # noqa: PLC0415
+
+    # ── Phase 1: embed the query (once) ───────────────────────────────────
     with console.status("[cyan]Embedding query…[/cyan]", spinner="dots"):
         query_vec = _embedding_fn(prompt)
 
-    # ── Phase 2: search local library ────────────────────────────────────
+    # ── Phase 2: search local library (once) ─────────────────────────────
     with console.status("[cyan]Searching local library…[/cyan]", spinner="dots"):
         local_hits = database.search_similar(query_vec, top_k=3)
+    confidence = database.compute_confidence(local_hits)
 
-    candidates: list[tuple[str, str]]
-    source_label: str
+    # ── Phases 3–4: loop supports force-LLM bypass ────────────────────────
+    force_llm = False
+    used_llm_fallback = False
+    selected: str
 
-    if local_hits:
-        # High-confidence library hits — no LLM needed
-        candidates = [(e.command, e.description) for e in local_hits]
-        source_label = "from library"
-        console.print(f"[green]Found {len(candidates)} match(es) in your local library.[/green]")
-    else:
-        # ── Phase 3: LLM fallback ─────────────────────────────────────────
-        console.print("[dim]No local matches found — asking the AI…[/dim]")
-        try:
-            with console.status("[cyan]Generating commands…[/cyan]", spinner="dots"):
-                candidates = llm.generate_commands(prompt, n=3)
+    while True:
+        if local_hits and not force_llm and confidence >= database._CONFIDENCE_THRESHOLD:
+            candidates = [(e.command, e.description) for e in local_hits]
+            source_label = "from library"
+            allow_regenerate = True
+            console.print(
+                f"[green]Found {len(candidates)} match(es) in your local library.[/green] "
+                f"[dim](confidence: {confidence:.0%})[/dim]"
+            )
+        else:
+            console.print("[dim]No local matches — asking the AI…[/dim]" if not force_llm else "[dim]Asking the AI…[/dim]")
+            try:
+                with console.status("[cyan]Generating commands…[/cyan]", spinner="dots"):
+                    candidates = llm.generate_commands(prompt, n=3)
+            except RuntimeError as exc:
+                console.print(f"[red]LLM error:[/red] {exc}")
+                raise typer.Exit(1)
             source_label = "from AI"
-        except RuntimeError as exc:
-            console.print(f"[red]LLM error:[/red] {exc}")
+            allow_regenerate = False
+            used_llm_fallback = True
+
+        if not candidates:
+            console.print("[yellow]No commands generated.[/yellow]")
             raise typer.Exit(1)
 
-    if not candidates:
-        console.print("[yellow]No commands generated.[/yellow]")
-        raise typer.Exit(1)
+        result = ui.select_command(candidates, source_label=source_label, allow_regenerate=allow_regenerate)
 
-    # ── Phase 4: interactive selection ────────────────────────────────────
-    selected = ui.select_command(candidates, source_label=source_label)
-    if selected is None:
+        if result is ui.REGENERATE:
+            force_llm = True
+            continue
+        if result is None:
+            raise typer.Exit()
+        selected = result
+        break
+
+    # ── Phase 5: sandbox preview ──────────────────────────────────────────
+    if not run_sandbox(selected):
+        console.print("[dim]Execution cancelled.[/dim]")
         raise typer.Exit()
 
-    # ── Phase 5: execute ──────────────────────────────────────────────────
+    # ── Phase 5b: real execution ──────────────────────────────────────────
     _run_command(selected)
 
     # ── Phase 6: offer to save ────────────────────────────────────────────
     if ui.prompt_save():
-        desc, tags = ui.prompt_description_and_tags(selected)
+        desc, tags = ui.prompt_description_and_tags(selected, suggested_description=prompt)
         _save_after_run(selected, description=desc, tags=tags)
 
-        # Also bump usage if it came from the library
-        if local_hits:
+        # Bump usage only if result came from the library (not LLM fallback)
+        if not used_llm_fallback and local_hits:
             for hit in local_hits:
                 if hit.command == selected:
                     database.increment_usage(hit.id)
@@ -190,10 +224,13 @@ def search(
         raise typer.Exit(1)
 
     if execute:
+        from cli_ai.sandbox import run_sandbox  # noqa: PLC0415
+
         candidates = [(e.command, e.description) for e in hits]
         selected = ui.select_command(candidates, source_label="from library")
-        if selected:
-            _run_command(selected)
+        if selected and selected is not ui.REGENERATE:
+            if run_sandbox(selected):
+                _run_command(selected)
         return
 
     # Pretty-print results table
