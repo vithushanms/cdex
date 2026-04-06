@@ -4,8 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 from pathlib import Path
 from typing import Optional
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+
+def _validate_uuid(value: str) -> str:
+    """Raise ValueError if *value* is not a canonical UUID string."""
+    if not _UUID_RE.match(value):
+        raise ValueError(f"Invalid ID format: {value!r}")
+    return value
 
 import lancedb
 import pyarrow as pa
@@ -14,6 +27,9 @@ from cli_ai.models import CommandEntry, CommandPack, CommandPackEntry
 
 # Default DB location: ~/.cli_ai/db
 _DEFAULT_DB_PATH = Path.home() / ".cli_ai" / "db"
+
+# Module-level connection singleton — avoids reopening file handles on every call.
+_connection: lancedb.LanceDBConnection | None = None
 
 # Arrow schema that mirrors CommandEntry (embedding column added dynamically)
 _BASE_SCHEMA = pa.schema(
@@ -45,7 +61,10 @@ def _open_table(db: lancedb.LanceDBConnection) -> lancedb.table.LanceTable:
 
 
 def get_db() -> lancedb.LanceDBConnection:
-    return lancedb.connect(str(_db_path()))
+    global _connection
+    if _connection is None:
+        _connection = lancedb.connect(str(_db_path()))
+    return _connection
 
 
 # ---------------------------------------------------------------------------
@@ -63,15 +82,21 @@ def save_command(entry: CommandEntry) -> None:
 
     # Dedup: if the exact command string already exists, reuse its ID so we
     # update in place rather than insert a duplicate.
-    safe_cmd = entry.command.replace("'", "''")
+    # Python-side filter avoids SQL injection via command string content.
     try:
-        existing = table.search().where(f"command = '{safe_cmd}'").limit(1).to_list()
+        # Project to metadata columns only — avoids loading 384-float vectors for every row.
+        all_rows = (
+            table.to_arrow()
+            .select(["id", "command", "usage_count", "is_favorite"])
+            .to_pylist()
+        )
+        existing = [r for r in all_rows if r["command"] == entry.command][:1]
     except Exception:
         existing = []
 
     if existing:
         # Preserve the original row's identity and usage stats.
-        existing_id = existing[0]["id"]
+        existing_id = _validate_uuid(existing[0]["id"])
         table.delete(f"id = '{existing_id}'")
         row = {
             "id": existing_id,
@@ -98,27 +123,29 @@ def save_command(entry: CommandEntry) -> None:
 
 def increment_usage(command_id: str) -> None:
     """Bump the usage_count for a stored command."""
+    safe_id = _validate_uuid(command_id)
     db = get_db()
     table = _open_table(db)
-    results = table.search().where(f"id = '{command_id}'").limit(1).to_list()
+    results = table.search().where(f"id = '{safe_id}'", prefilter=True).limit(1).to_list()
     if not results:
         return
     row = results[0]
     row["usage_count"] = row.get("usage_count", 0) + 1
-    table.delete(f"id = '{command_id}'")
+    table.delete(f"id = '{safe_id}'")
     table.add([row])
 
 
 def toggle_favorite(command_id: str) -> bool:
     """Toggle is_favorite for a command. Returns the new state."""
+    safe_id = _validate_uuid(command_id)
     db = get_db()
     table = _open_table(db)
-    results = table.search().where(f"id = '{command_id}'").limit(1).to_list()
+    results = table.search().where(f"id = '{safe_id}'", prefilter=True).limit(1).to_list()
     if not results:
         raise KeyError(f"No command with id={command_id}")
     row = results[0]
     row["is_favorite"] = not row.get("is_favorite", False)
-    table.delete(f"id = '{command_id}'")
+    table.delete(f"id = '{safe_id}'")
     table.add([row])
     return row["is_favorite"]
 
@@ -160,7 +187,8 @@ def search_similar(
             .limit(top_k)
             .to_list()
         )
-    except Exception:
+    except Exception as exc:
+        print(f"[cli_ai] warning: vector search failed — {exc}", file=sys.stderr)
         return []
 
     entries: list[CommandEntry] = []
@@ -221,7 +249,10 @@ def list_all() -> list[CommandEntry]:
     db = get_db()
     table = _open_table(db)
     try:
-        rows = table.search().limit(10_000).to_list()
+        arrow_tbl = table.to_arrow().select(
+            ["id", "command", "description", "tags", "usage_count", "is_favorite"]
+        )
+        rows = arrow_tbl.to_pylist()
     except Exception:
         return []
     return [_row_to_entry(r) for r in rows]
@@ -268,18 +299,51 @@ def export_library(dest: Path) -> int:
     return len(pack.commands)
 
 
-def import_library(src: Path, embed_fn) -> int:
+_MAX_IMPORT_BYTES = 10 * 1024 * 1024  # 10 MB
+_MAX_FIELD_LEN = 4096  # max chars for command/description fields
+
+
+def import_library(src: Path, embed_fn, embed_batch_fn=None) -> int:
     """
     Import commands from a JSON pack, re-computing embeddings locally.
+
     *embed_fn* is a callable(text: str) -> list[float].
+    *embed_batch_fn* is an optional callable(texts: list[str]) -> list[list[float]].
+    When supplied, all embeddings are computed in a single batched call (faster).
+
     Returns the number of commands imported.
     """
+    file_size = src.stat().st_size
+    if file_size > _MAX_IMPORT_BYTES:
+        raise ValueError(
+            f"Import file is {file_size:,} bytes — exceeds the {_MAX_IMPORT_BYTES:,}-byte limit. "
+            "Only import packs from trusted sources."
+        )
     raw = json.loads(src.read_text(encoding="utf-8"))
     pack = CommandPack.model_validate(raw)
-    count = 0
+
+    # Validate field lengths before touching the DB.
     for item in pack.commands:
-        text = f"{item.description} {item.command}"
-        embedding = embed_fn(text)
+        if len(item.command) > _MAX_FIELD_LEN:
+            raise ValueError(
+                f"Command field too long ({len(item.command)} chars, max {_MAX_FIELD_LEN}): "
+                f"{item.command[:80]!r}…"
+            )
+        if len(item.description) > _MAX_FIELD_LEN:
+            raise ValueError(
+                f"Description field too long ({len(item.description)} chars, max {_MAX_FIELD_LEN}): "
+                f"{item.description[:80]!r}…"
+            )
+
+    # Batch-embed all texts in one ONNX call when possible.
+    texts = [f"{item.description} {item.command}" for item in pack.commands]
+    if embed_batch_fn is not None:
+        embeddings = embed_batch_fn(texts)
+    else:
+        embeddings = [embed_fn(t) for t in texts]
+
+    count = 0
+    for item, embedding in zip(pack.commands, embeddings):
         entry = CommandEntry(
             id=item.id,
             command=item.command,

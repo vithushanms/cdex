@@ -6,7 +6,6 @@ Provides the interactive first-time setup wizard (cli_ai init).
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -40,7 +39,7 @@ def write_config(values: dict[str, str]) -> None:
     Existing keys not present in *values* are preserved.
     Creates the ~/.cli_ai/ directory if needed.
     """
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     # Read existing content
     existing: dict[str, str] = {}
@@ -54,9 +53,10 @@ def write_config(values: dict[str, str]) -> None:
     # Merge
     existing.update(values)
 
-    # Write back
+    # Write back — restrict permissions so other users can't read the API key.
     lines = [f"{k}={v}" for k, v in existing.items()]
     CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    CONFIG_PATH.chmod(0o600)
 
 
 # ---------------------------------------------------------------------------

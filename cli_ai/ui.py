@@ -19,6 +19,7 @@ Variable interpolation:
 from __future__ import annotations
 
 import re
+import shlex
 import sys
 import termios
 import tty
@@ -35,10 +36,17 @@ from rich.text import Text
 
 
 class _RegenerateSignal:
-    """Returned by select_command() when the user requests a fresh LLM call."""
+    """Returned by select_command() when the user requests a fresh LLM call.
+
+    ``feedback`` carries optional free-text the user typed to guide the next
+    generation (e.g. "use sudo", "avoid deprecated flags").
+    """
+
+    def __init__(self, feedback: str | None = None) -> None:
+        self.feedback = feedback
 
 
-REGENERATE: _RegenerateSignal = _RegenerateSignal()
+REGENERATE: type[_RegenerateSignal] = _RegenerateSignal  # kept for isinstance checks
 
 console = Console()
 
@@ -77,7 +85,6 @@ def _getch() -> str:
 def select_command(
     candidates: list[tuple[str, str]],
     source_label: str = "",
-    allow_regenerate: bool = False,
 ) -> Union[str, _RegenerateSignal, None]:
     """
     Display an interactive panel letting the user cycle through *candidates*
@@ -89,7 +96,8 @@ def select_command(
                       (e.g. "from library" or "from AI").
 
     Returns:
-        The selected command string, or None if the user cancelled.
+        The selected command string, a ``_RegenerateSignal`` (with optional
+        ``feedback`` text) if the user pressed ``r``, or None if cancelled.
     """
     if not candidates:
         console.print("[yellow]No commands to display.[/yellow]")
@@ -103,10 +111,7 @@ def select_command(
         counter = Text(f"[{idx + 1}/{total}]", style="bold cyan")
         command_text = Text(cmd, style="bold green")
         desc_text = Text(desc, style="dim white")
-        nav_str = "↑/↓  or  j/k  to cycle  ·  Enter  to select"
-        if allow_regenerate:
-            nav_str += "  ·  r  to regenerate"
-        nav_str += "  ·  q  to cancel"
+        nav_str = "↑/↓  or  j/k  to cycle  ·  Enter  to select  ·  r  to regenerate  ·  q  to cancel"
         nav = Text(nav_str, style="dim")
         body = Text.assemble(
             counter, "  ", command_text, "\n", desc_text, "\n\n", nav
@@ -139,9 +144,11 @@ def select_command(
             _render(clear=True)
         elif key in ("\r", "\n"):  # Enter — select
             break
-        elif key == "r" and allow_regenerate:  # regenerate — bypass cache
-            console.print("[dim]Regenerating with AI…[/dim]")
-            return REGENERATE
+        elif key == "r":  # regenerate with optional feedback
+            raw = console.input(
+                "\n[dim]Feedback for AI[/dim] [italic dim](optional — press Enter to skip)[/italic dim]: "
+            ).strip()
+            return _RegenerateSignal(feedback=raw or None)
         elif key in ("q", "\x03"):  # q or Ctrl-C — cancel
             console.print("[dim]Cancelled.[/dim]")
             return None
@@ -175,7 +182,7 @@ def _interpolate_variables(command: str) -> str:
         if name in seen:
             continue
         value = console.input(f"  [cyan]{name}[/cyan]: ").strip()
-        seen[name] = value
+        seen[name] = shlex.quote(value)
 
     for name, value in seen.items():
         result = result.replace(f"<{name}>", value)
@@ -188,10 +195,40 @@ def _interpolate_variables(command: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def prompt_yn(question: str, default: bool = False) -> bool:
+    """Display *question* and read a single y/n keystroke — no Enter required.
+
+    'y'/'Y' → True, 'n'/'N' → False, Enter → *default*.
+    """
+    hint = "[Y/n]" if default else "[y/N]"
+    console.print(f"\n{question} {hint} ", end="")
+    key = _getch()
+    if key in ("y", "Y"):
+        sys.stdout.write("y\n")
+        sys.stdout.flush()
+        return True
+    if key in ("n", "N"):
+        sys.stdout.write("n\n")
+        sys.stdout.flush()
+        return False
+    # Enter or anything else → default
+    sys.stdout.write(("y" if default else "n") + "\n")
+    sys.stdout.flush()
+    return default
+
+
+def prompt_retry_on_failure(returncode: int) -> bool:
+    """Ask the user if they want the AI to regenerate after a failed command."""
+    return prompt_yn(
+        f"[yellow]Command failed (exit {returncode}).[/yellow] "
+        "[bold]Regenerate with AI using the error output?[/bold]",
+        default=False,
+    )
+
+
 def prompt_save() -> bool:
     """Ask the user whether to save the executed command. Returns True/False."""
-    answer = console.input("\n[bold]Save this command to your library?[/bold] [Y/n] ").strip().lower()
-    return answer in ("", "y", "yes")
+    return prompt_yn("[bold]Save this command to your library?[/bold]", default=True)
 
 
 def prompt_description_and_tags(command: str, suggested_description: str = "") -> tuple[str, list[str]]:

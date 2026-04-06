@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -51,13 +52,36 @@ def _embedding_fn(text: str) -> list[float]:
     return embed(text)
 
 
-def _run_command(command: str) -> None:
-    """Execute *command* in the user's shell and stream output."""
-    console.print(f"\n[dim]$ {command}[/dim]")
+def _embedding_batch_fn(texts: list[str]) -> list[list[float]]:
+    """Batch variant — encodes all texts in one ONNX call (used during import)."""
+    from cli_ai.embeddings import embed_batch  # noqa: PLC0415
+
+    return embed_batch(texts)
+
+
+def _get_shell() -> str:
+    """Return the user's shell, falling back to /bin/sh if the value is unsafe."""
     shell = os.environ.get("SHELL", "/bin/sh")
-    result = subprocess.run([shell, "-c", command])
+    shell_path = Path(shell)
+    if not shell_path.is_absolute() or not shell_path.exists():
+        return "/bin/sh"
+    return shell
+
+
+def _run_command(command: str) -> tuple[int, str]:
+    """Execute *command* in the user's shell; stdout streams live, stderr is captured.
+
+    Returns (returncode, stderr_text) so callers can use the error output as
+    context for LLM regeneration.
+    """
+    console.print(f"\n[dim]$ {command}[/dim]")
+    result = subprocess.run([_get_shell(), "-c", command], stderr=subprocess.PIPE, text=True)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
     if result.returncode != 0:
         console.print(f"[red]Process exited with code {result.returncode}[/red]")
+    return result.returncode, result.stderr or ""
 
 
 def _save_after_run(command: str, description: str = "", tags: list[str] | None = None) -> None:
@@ -121,65 +145,77 @@ def default(
         local_hits = database.search_similar(query_vec, top_k=3)
     confidence = database.compute_confidence(local_hits)
 
-    # ── Phases 3–4: loop supports force-LLM bypass ────────────────────────
+    # ── Phases 3–6: main loop (supports regenerate + retry-on-failure) ────
     force_llm = False
     used_llm_fallback = False
+    error_context: str | None = None
     selected: str
 
     while True:
         if local_hits and not force_llm and confidence >= database._CONFIDENCE_THRESHOLD:
             candidates = [(e.command, e.description) for e in local_hits]
             source_label = "from library"
-            allow_regenerate = True
             console.print(
                 f"[green]Found {len(candidates)} match(es) in your local library.[/green] "
                 f"[dim](confidence: {confidence:.0%})[/dim]"
             )
         else:
-            console.print("[dim]No local matches — asking the AI…[/dim]" if not force_llm else "[dim]Asking the AI…[/dim]")
+            if error_context:
+                console.print("[dim]Asking the AI for a better command…[/dim]")
+            else:
+                console.print("[dim]No local matches — asking the AI…[/dim]" if not force_llm else "[dim]Asking the AI…[/dim]")
             try:
                 with console.status("[cyan]Generating commands…[/cyan]", spinner="dots"):
-                    candidates = llm.generate_commands(prompt, n=3)
+                    candidates = llm.generate_commands(prompt, n=3, error_context=error_context)
             except RuntimeError as exc:
                 console.print(f"[red]LLM error:[/red] {exc}")
                 raise typer.Exit(1)
             source_label = "from AI"
-            allow_regenerate = False
             used_llm_fallback = True
 
         if not candidates:
             console.print("[yellow]No commands generated.[/yellow]")
             raise typer.Exit(1)
 
-        result = ui.select_command(candidates, source_label=source_label, allow_regenerate=allow_regenerate)
+        result = ui.select_command(candidates, source_label=source_label)
 
-        if result is ui.REGENERATE:
+        if isinstance(result, ui._RegenerateSignal):
             force_llm = True
+            error_context = f"User feedback: {result.feedback}" if result.feedback else None
             continue
         if result is None:
             raise typer.Exit()
         selected = result
-        break
 
-    # ── Phase 5: sandbox preview ──────────────────────────────────────────
-    if not run_sandbox(selected):
-        console.print("[dim]Execution cancelled.[/dim]")
-        raise typer.Exit()
+        # ── Phase 5: sandbox preview ──────────────────────────────────────
+        if not run_sandbox(selected):
+            console.print("[dim]Execution cancelled.[/dim]")
+            raise typer.Exit()
 
-    # ── Phase 5b: real execution ──────────────────────────────────────────
-    _run_command(selected)
+        # ── Phase 5b: real execution ──────────────────────────────────────
+        returncode, stderr = _run_command(selected)
 
-    # ── Phase 6: offer to save ────────────────────────────────────────────
-    if ui.prompt_save():
-        desc, tags = ui.prompt_description_and_tags(selected, suggested_description=prompt)
-        _save_after_run(selected, description=desc, tags=tags)
+        # ── Retry on failure ──────────────────────────────────────────────
+        if returncode != 0 and ui.prompt_retry_on_failure(returncode):
+            error_context = f"Command: {selected}\nExit code: {returncode}"
+            if stderr.strip():
+                error_context += f"\nError output:\n{stderr.strip()}"
+            force_llm = True
+            continue
 
-        # Bump usage only if result came from the library (not LLM fallback)
+        # ── Phase 6: bump usage for library hits (always, on successful run) ─
         if not used_llm_fallback and local_hits:
             for hit in local_hits:
                 if hit.command == selected:
                     database.increment_usage(hit.id)
                     break
+
+        # ── Phase 7: offer to save ────────────────────────────────────────
+        if ui.prompt_save():
+            desc, tags = ui.prompt_description_and_tags(selected, suggested_description=prompt)
+            _save_after_run(selected, description=desc, tags=tags)
+
+        break
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +264,7 @@ def search(
 
         candidates = [(e.command, e.description) for e in hits]
         selected = ui.select_command(candidates, source_label="from library")
-        if selected and selected is not ui.REGENERATE:
+        if selected and not isinstance(selected, ui._RegenerateSignal):
             if run_sandbox(selected):
                 _run_command(selected)
         return
@@ -330,7 +366,7 @@ def import_pack(
         raise typer.Exit(1)
 
     with console.status("[cyan]Importing and embedding commands…[/cyan]", spinner="dots"):
-        count = database.import_library(file, embed_fn=_embedding_fn)
+        count = database.import_library(file, embed_fn=_embedding_fn, embed_batch_fn=_embedding_batch_fn)
     console.print(f"[green]Imported {count} command(s) from[/green] [bold]{file}[/bold]")
 
 
