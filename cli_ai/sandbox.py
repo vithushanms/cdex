@@ -59,15 +59,28 @@ def _dockerfile_path() -> Path | None:
 
 
 def _confirm_real_exec() -> bool:
-    answer = console.input("\nExecute for real in your environment? [y/N] ").strip().lower()
-    return answer in ("y", "yes")
+    from cli_ai.ui import prompt_yn  # noqa: PLC0415
+
+    return prompt_yn("Execute for real in your environment?", default=False)
+
+
+def _get_shell() -> str:
+    """Return the user's shell, falling back to /bin/sh if the value is unsafe."""
+    shell = os.environ.get("SHELL", "/bin/sh")
+    shell_path = Path(shell)
+    if not shell_path.is_absolute() or not shell_path.exists():
+        return "/bin/sh"
+    return shell
 
 
 def _local_sandbox(command: str) -> bool:
     """Run command in the current shell as a sandbox preview, then confirm."""
+    console.print(
+        "\n[bold red]⚠  Local sandbox: this runs in your REAL environment.[/bold red] "
+        "[dim]Set CDEX_DOCKERFILE_PATH to use an isolated Docker sandbox instead.[/dim]"
+    )
     console.print("\n[bold yellow]─── Sandbox run ───────────────────────────────[/bold yellow]")
-    shell = os.environ.get("SHELL", "/bin/sh")
-    subprocess.run([shell, "-c", command])
+    subprocess.run([_get_shell(), "-c", command])
     console.print("[bold yellow]─── End sandbox ────────────────────────────────[/bold yellow]")
     return _confirm_real_exec()
 
@@ -82,8 +95,12 @@ def _docker_sandbox(command: str, dockerfile: Path) -> bool:
         capture_output=False,
     )
     if build_result.returncode != 0:
-        console.print("[red]Docker build failed — falling back to local sandbox.[/red]")
-        return _local_sandbox(command)
+        console.print(
+            "[red]Docker build failed. Cancelling execution — "
+            "refusing to silently fall back to your real shell.[/red]\n"
+            "[dim]Fix the Dockerfile or unset CDEX_DOCKERFILE_PATH to use local sandbox mode.[/dim]"
+        )
+        return False
 
     console.print("\n[bold yellow]─── Docker sandbox run ─────────────────────────[/bold yellow]")
     run_result = subprocess.run(
@@ -103,5 +120,6 @@ def _no_permission_sandbox(command: str) -> bool:
         "[yellow]Execution permission not configured.[/yellow] "
         "Run [bold]cdex init[/bold] to set a default, or grant one-time permission below."
     )
-    answer = console.input("Run this command now? [y/n]: ").strip().lower()
-    return answer in ("y", "yes")
+    from cli_ai.ui import prompt_yn  # noqa: PLC0415
+
+    return prompt_yn("Run this command now?", default=False)
